@@ -444,7 +444,6 @@ impl Library {
         stale
     }
 
-    /// the module called name.
     /// marks the function of unit that starts at start stale, as if its code
     /// had changed, so that the interpreter runs it, for a host that has to
     /// see it run instruction by instruction. whether there is one.
@@ -485,6 +484,7 @@ impl Library {
         marked
     }
 
+    /// the module called name.
     pub fn module_index(&self, name: &str) -> Option<usize> {
         self.modules().iter().position(|module| module.name() == name)
     }
