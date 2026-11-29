@@ -1203,6 +1203,7 @@ mod tests {
             r#"#include "overrides.h"
 
 RECOMP_OVERRIDE(0x00100008) {
+    BUDGET_ATOMIC(0x00100008u, 2);
     uint32_t start = ctx->r[0], end = start;
     BUDGET(0x00100008u, 4);
     while (mem_read8(ctx, end))
