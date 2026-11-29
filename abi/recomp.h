@@ -784,7 +784,7 @@ static inline uint32_t recomp_call(Context *ctx) {
             SYNC_OUT(); \
             ctx->r[15] = (address); \
             ctx->exit = EXIT_BUDGET; \
-            return; \
+            return RECOMP_STOPPED; \
         } \
         BUDGET_LEFT -= (int32_t)(count); \
     } while (0)
