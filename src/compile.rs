@@ -111,10 +111,15 @@ impl Compiler {
         command
     }
 
+    /// what it says its version is, empty if it doesn't
+    fn version(&self) -> String {
+        let output = self.command().arg("--version").output();
+        output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default()
+    }
+
     /// is it gcc, the others refuse its garbage options
     fn is_gcc(&self) -> bool {
-        let output = self.command().arg("--version").output();
-        output.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("Free Software Foundation"))
+        self.version().contains("Free Software Foundation")
     }
 
     /// how it's called, for messages
@@ -200,39 +205,51 @@ pub fn check(given: Option<&Compiler>) -> Result<Compiler, String> {
 }
 
 /// compiles sources (names inside dir) at pace and links them into library, telling progress after each one
-pub fn compile(compiler: &Compiler, dir: &Path, sources: &[String], library: &Path, progress: Progress, pace: Pace) -> Result<(), String> {
-    shared(compiler, &objects(compiler, dir, sources, progress, pace)?, library)
+/// returns how many objects it took from an earlier build, see objects
+pub fn compile(compiler: &Compiler, dir: &Path, sources: &[String], library: &Path, progress: Progress, pace: Pace) -> Result<usize, String> {
+    let (objects, reused) = objects_reusing(compiler, dir, sources, progress, pace)?;
+    shared(compiler, &objects, library)?;
+    Ok(reused)
 }
 
 /// compiles sources (names inside dir) each into an object next to it, stopping when progress says so
 /// a compiler starts once spare memory holds what it'll likely take, and one always runs
 /// so a low memory box builds slower instead of going oom
-pub fn objects(
-    compiler: &Compiler,
-    dir: &Path,
-    sources: &[String],
-    progress: Progress,
-    pace: Pace,
-) -> Result<Vec<PathBuf>, String> {
-    let gcc = compiler.is_gcc();
+/// an object an earlier build made from the same source, headers, compiler and flags gets used again, see Stamp
+pub fn objects(compiler: &Compiler, dir: &Path, sources: &[String], progress: Progress, pace: Pace) -> Result<Vec<PathBuf>, String> {
+    objects_reusing(compiler, dir, sources, progress, pace).map(|(objects, _)| objects)
+}
+
+/// objects, plus how many of them it used again
+fn objects_reusing(compiler: &Compiler, dir: &Path, sources: &[String], progress: Progress, pace: Pace) -> Result<(Vec<PathBuf>, usize), String> {
+    let version = compiler.version();
+    let gcc = version.contains("Free Software Foundation");
+    let flags: Vec<&str> = [FLAGS, if gcc { GCC_FLAGS } else { &[] }, if cfg!(windows) { &[][..] } else { UNIX_FLAGS }].concat();
+    let compiling = format!("{}\n{version}\n{}", compiler.describe(), flags.join(" "));
+    let stamps: Vec<Stamp> = sources.iter().map(|source| Stamp::of(dir, source, &compiling)).collect();
     let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let budget = spare_memory().map(|spare| spare.saturating_sub(RESERVE));
     let needs: Vec<u64> = sources.iter().map(|source| memory_needed(&dir.join(source))).collect();
-    // biggest first, so none of them starts last and holds the others up
-    let mut order: Vec<usize> = (0..sources.len()).collect();
+    // biggest first, so none of them starts last and holds the others up, the ones an earlier build made left out
+    let mut order: Vec<usize> = (0..sources.len()).filter(|&i| !stamps[i].matches()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(needs[i]));
+    let reused = sources.len() - order.len();
+    if reused > 0 && !progress(reused, sources.len()) {
+        return Err("stopped".to_owned());
+    }
 
     // next in order to start, plus memory and compilers in use
     let state = Mutex::new((0usize, 0u64, 0usize));
     let freed = Condvar::new();
-    let done = AtomicUsize::new(0);
+    let done = AtomicUsize::new(reused);
     let stopped = AtomicBool::new(false);
     let failures = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for worker in 0..jobs {
             // the last core's compiler, the one a game being played gets, unless it's the only one
             let spare = worker > 0 && worker == jobs - 1;
-            let (state, freed, done, stopped, failures, order, needs) = (&state, &freed, &done, &stopped, &failures, &order, &needs);
+            let (state, freed, done, stopped, failures, order, needs, flags, stamps) =
+                (&state, &freed, &done, &stopped, &failures, &order, &needs, &flags, &stamps);
             scope.spawn(move || loop {
                 let index = {
                     let mut state = state.lock().unwrap();
@@ -257,10 +274,9 @@ pub fn objects(
                 if pace.background() {
                     lower(&mut command);
                 }
+                stamps[index].clear();
                 let status = command
-                    .args(FLAGS)
-                    .args(if gcc { GCC_FLAGS } else { &[] })
-                    .args(if cfg!(windows) { &[][..] } else { UNIX_FLAGS })
+                    .args(flags)
                     .arg("-I")
                     .arg(dir)
                     .arg("-c")
@@ -268,7 +284,9 @@ pub fn objects(
                     .arg("-o")
                     .arg(path.with_extension("o"))
                     .status();
-                if !status.is_ok_and(|s| s.success()) {
+                if status.is_ok_and(|s| s.success()) {
+                    stamps[index].write();
+                } else {
                     failures.lock().unwrap().push(source.clone());
                 }
                 if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, sources.len()) {
@@ -288,7 +306,62 @@ pub fn objects(
     if !failures.is_empty() {
         return Err(format!("{} failed to compile, {}", failures.len(), failures.join(" ")));
     }
-    Ok(sources.iter().map(|source| dir.join(source).with_extension("o")).collect())
+    Ok((sources.iter().map(|source| dir.join(source).with_extension("o")).collect(), reused))
+}
+
+/// what an object was made from, written next to it as name.stamp once it's made: a hash of its source, the headers
+/// the source includes, the compiler's name and version and the flags. an object whose stamp says the same as now
+/// gets used again, so a build after a small change compiles only the files that changed
+/// the prototype headers (functions.h, m001_functions.h...) are left out: every func is uint32_t f(Context *), a source
+/// names whatever it calls, and one calling a func that's gone is a changed source, so a header w/ funcs added or gone
+/// makes the same object of a source that didn't change
+struct Stamp {
+    path: PathBuf,
+    object: PathBuf,
+    hash: u64,
+}
+
+impl Stamp {
+    fn of(dir: &Path, source: &str, compiling: &str) -> Stamp {
+        let path = dir.join(source);
+        let mut hash = recomp_abi::CodeHash::default();
+        let mut add = |bytes: &[u8]| {
+            hash.add(&(bytes.len() as u64).to_le_bytes());
+            hash.add(bytes);
+        };
+        add(compiling.as_bytes());
+        let text = std::fs::read(&path).unwrap_or_default();
+        add(&text);
+        // quoted includes, from the source's folder or else dir, as the compiler looks for them
+        let folder = path.parent().unwrap_or(dir);
+        for line in String::from_utf8_lossy(&text).lines().filter(|line| line.starts_with("#include \"")) {
+            let Some(header) = line["#include \"".len()..].split('"').next() else { continue };
+            if header.ends_with("functions.h") {
+                continue;
+            }
+            add(header.as_bytes());
+            add(&std::fs::read(folder.join(header)).or_else(|_| std::fs::read(dir.join(header))).unwrap_or_default());
+        }
+        Stamp { path: path.with_extension("stamp"), object: path.with_extension("o"), hash: hash.value() }
+    }
+
+    fn text(&self) -> String {
+        format!("{:016X}\n", self.hash)
+    }
+
+    /// is there an object made from what the source is made from now
+    fn matches(&self) -> bool {
+        self.object.exists() && std::fs::read_to_string(&self.path).is_ok_and(|stamp| stamp == self.text())
+    }
+
+    /// b4 compiling, so an object a compile stopped or failed partway thru never gets taken for one that's whole
+    fn clear(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    fn write(&self) {
+        let _ = std::fs::write(&self.path, self.text());
+    }
 }
 
 /// links objects into a shared lib, on windows gcc's runtime goes in too so the DLL needs no buddies
@@ -433,6 +506,35 @@ mod tests {
         let playing = AtomicBool::new(true);
         let objects = objects(&compiler, &dir, &sources, &|_, _| true, Pace::Background { playing: Some(&playing) }).unwrap();
         assert!(objects.iter().all(|object| object.exists()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// a build again compiles only the files whose source or included header changed, a prototype header aside,
+    /// and a stamp that doesn't match, or an object that's gone, gets the file compiled again
+    #[test]
+    fn objects_made_from_the_same_files_get_used_again() {
+        let Some(compiler) = Compiler::find() else { return };
+        let dir = std::env::temp_dir().join(format!("3dsrecomp stamps {}", std::process::id()));
+        std::fs::create_dir_all(dir.join("hand")).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        write("recomp.h", "#define ONE 1\n");
+        write("functions.h", "int a(void);\n");
+        write("a.c", "#include \"recomp.h\"\n#include \"functions.h\"\nint a(void) { return ONE; }\n");
+        write("b.c", "#include \"functions.h\"\nint b(void) { return a(); }\n");
+        write("hand/c.c", "#include \"recomp.h\"\nint c(void) { return ONE; }\n");
+        let sources = ["a.c".to_owned(), "b.c".to_owned(), "hand/c.c".to_owned()];
+        let build = || objects_reusing(&compiler, &dir, &sources, &|_, _| true, Pace::Full).unwrap().1;
+        assert_eq!(build(), 0);
+        assert_eq!(build(), 3);
+        write("b.c", "#include \"functions.h\"\nint b(void) { return a() + 1; }\n");
+        assert_eq!(build(), 2, "b changed");
+        write("functions.h", "int a(void);\nint d(void);\n");
+        assert_eq!(build(), 3, "a prototype header changes no object");
+        write("recomp.h", "#define ONE 2\n");
+        assert_eq!(build(), 1, "a and hand/c include recomp.h");
+        std::fs::remove_file(dir.join("b.o")).unwrap();
+        std::fs::write(dir.join("a.stamp"), "0\n").unwrap();
+        assert_eq!(build(), 1, "b's object and a's stamp are wrong");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

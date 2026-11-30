@@ -28,11 +28,20 @@ or writes the fields after `ticks`.
 - `recomp.h`, a copy of the interface;
 - `entries.c`, which holds the tables described below;
 - one header per program, with the prototypes of its functions;
-- `code000.c`, `code001.c` and so on, which hold the functions;
-- `giant000.c`, `giant001.c` and so on, one per function of 2,000
-  instructions or more. Each turns optimizing off for that function with a
-  pragma that gcc and clang read, since optimizing one that big takes longer
-  than the rest of the build;
+- `code_<address>.c` files, which hold the functions, about 5,000
+  instructions each, named after the first one (modules' have `m001_` and so
+  on before the address);
+- `giant_<address>.c` files, one per function of 2,000 instructions or more.
+  Each turns optimizing off for that function with a pragma that gcc and
+  clang read, since optimizing one that big takes longer than the rest of
+  the build;
+- `layout.txt`, the file and number each function got. The next build in the
+  same folder keeps them: a function it didn't have before goes in a new
+  file, so after a small change, like a mod or an update, only the files of
+  the functions that changed come out different;
+- a `.stamp` next to each object, a hash of its source, the headers it
+  includes, the compiler's version and the flags. A build uses an object
+  again when its stamp matches, so it compiles only the files that changed;
 - `<program id>.so`, all of the above compiled. The name is 16 uppercase hex
   digits, for example `000400000011C500.so`. On Windows it is a `.dll`, and
   on macOS a `.dylib`.

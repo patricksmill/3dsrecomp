@@ -126,16 +126,20 @@ pub fn generate(
         .enumerate()
         .map(|(i, ((name, program), analysis))| codegen::Unit { module: (i > 0).then_some(name.as_str()), program, analysis })
         .collect();
-    let generated = codegen::generate(&units, &replaced);
+    // each func in the place the last build in dir gave it, so the files of the ones that didn't change come out the same
+    let last = std::fs::read_to_string(dir.join(LAYOUT)).map(|text| codegen::Layout::read(&text)).unwrap_or_default();
+    let (generated, layout) = codegen::generate_laid(&units, &replaced, &last);
 
     let write = |path: &Path, contents: &[u8]| {
         std::fs::write(path, contents).map_err(|error| format!("could not write {}, {error}", path.display()))
     };
     let folder = if files.is_empty() { dir.clone() } else { dir.join("hand") };
     std::fs::create_dir_all(&folder).map_err(|error| format!("could not create {}, {error}", folder.display()))?;
+    remove_leftovers(&dir, &generated);
     for (name, contents) in &generated {
         write(&dir.join(name), contents.as_bytes())?;
     }
+    write(&dir.join(LAYOUT), layout.write().as_bytes())?;
     let mut sources: Vec<String> = generated.iter().map(|(name, _)| name.clone()).filter(|name| name.ends_with(".c")).collect();
     for file in &files {
         let name = format!("hand/{}", file.path.file_name().unwrap_or_default().to_string_lossy());
@@ -149,6 +153,27 @@ pub fn generate(
     let bytes = generated.iter().map(|(_, contents)| contents.len()).sum();
     events(Event::Generated { files: generated.len(), bytes, overrides: by_hand });
     Ok(Generated { title, dir, sources })
+}
+
+/// where generate keeps the places it gave the funcs, for the next build in the same dir
+pub const LAYOUT: &str = "layout.txt";
+
+/// takes out of dir the funcs' files an earlier build wrote that this one doesn't, w/ their objects and stamps,
+/// so they don't pile up. only names codegen gives, code_ and giant_ ones and the numbered ones it gave b4 those
+fn remove_leftovers(dir: &Path, generated: &[(String, String)]) {
+    let Ok(listing) = std::fs::read_dir(dir) else { return };
+    let ours = |name: &str| {
+        let stem = name.split('.').next().unwrap_or_default();
+        let numbered = |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        stem.starts_with("code_") || stem.starts_with("giant_") || numbered("code") || numbered("giant")
+    };
+    for entry in listing.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let source = name.split('.').next().map(|stem| format!("{stem}.c")).unwrap_or_default();
+        if ours(&name) && !generated.iter().any(|(file, _)| *file == source) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// the files of the pinned sets for the title's executable as it is, by its
@@ -195,7 +220,10 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
         events(Event::Compiled { done, total });
         !stopped()
     };
-    compile::compile(&compiler, &generated.dir, &generated.sources, &library, &progress, options.pace)?;
+    let reused = compile::compile(&compiler, &generated.dir, &generated.sources, &library, &progress, options.pace)?;
+    if reused > 0 {
+        events(Event::Note(format!("{reused} of {} files compiled as they were last time, and were used again", generated.sources.len())));
+    }
     events(Event::Built { library: library.clone(), took: start.elapsed() });
     if options.dir.is_some() {
         return Ok(library);

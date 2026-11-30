@@ -7,6 +7,7 @@
 
 mod arm;
 mod hoist;
+pub mod layout;
 mod locals;
 mod thumb;
 mod vfp;
@@ -16,6 +17,7 @@ use std::fmt::Write;
 
 use crate::discover::{Analysis, Function, Mode, Program};
 use crate::overrides::Override;
+pub use layout::{Layout, Place};
 
 pub use recomp_abi::HEADER;
 
@@ -144,7 +146,7 @@ const FILE_SIZE: usize = 5_000;
 /// which alone outlasted the rest of a build. funcs this big ran under 0.1% of an air battle's instrs
 const GIANT: usize = 2_000;
 
-/// what a giant func's file is called, w/ a number after it, so compiling knows it's one
+/// what a giant func's file is called, w/ its entry after it, so compiling knows it's one
 pub const GIANT_FILE: &str = "giant";
 
 /// what a giant func's file says before it, to compile it w/o optimizing whatever -O the compiler got
@@ -216,14 +218,17 @@ pub struct Unit<'a> {
 /// the C sources for the units, exe first, as (name, contents)
 /// overrides replace the funcs they override, overrides.h still lets them call those
 pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)> {
+    generate_laid(units, overrides, &Layout::default()).0
+}
+
+/// the C sources as generate writes them, each func kept in the place last gave it, plus the places they got
+/// a func last doesn't have goes in a new file, after the others of its unit, and gets a number after theirs
+/// a func last has but that's gone leaves its number unused, a row of nothing in the tables
+pub fn generate_laid(units: &[Unit], overrides: &[Override], last: &Layout) -> (Vec<(String, String)>, Layout) {
     let mut files = vec![("recomp.h".to_owned(), HEADER.to_owned())];
-    let mut sources: Vec<String> = Vec::new();
-    // funcs of GIANT instrs or more, each a file of its own
-    let mut giants: Vec<String> = Vec::new();
-    let mut source = String::new();
-    // headers the current file includes
-    let mut included = BTreeSet::new();
-    let mut size = 0;
+    // each file's funcs by entry, as C, w/ its unit's header
+    let mut bodies: BTreeMap<String, (String, BTreeMap<u32, String>)> = BTreeMap::new();
+    let mut layout = Layout::default();
     let mut tables = String::from("#include \"recomp.h\"\n");
     let mut modules = String::new();
     // each unit's Origins, exe first
@@ -250,6 +255,7 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
             })
             .collect();
         functions.retain(|entry, _| !containers.contains_key(entry));
+        let places = places(unit.module.unwrap_or_default(), &prefix, &functions, last);
 
         // calls go to the handwritten funcs, they reach the generated ones thru a func that enters them where they replace them
         let replaced: Vec<&Override> = overrides.iter().filter(|o| o.module.as_deref() == unit.module).collect();
@@ -282,7 +288,9 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
         let include = format!("#include \"{header}\"\n\n");
         // each func's labels plus the ones after what it interprets
         let mut resumed: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for (number, (&entry, function)) in functions.iter().enumerate() {
+        for (&entry, function) in &functions {
+            let place = &places[&entry];
+            let number = place.number as usize;
             // written once to see what goes to the interpreter (the code can stop after any of those)
             // then again w/ a label after each, where the host comes back in
             // plus the loads, stores and where each instr's C sits, which the shared page table looks come from
@@ -318,33 +326,17 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
                 accesses: &accesses,
                 plan: Some(&plan),
             };
-            if function.instructions.len() >= GIANT {
-                let mut own = format!("#include \"recomp.h\"\n{include}{UNOPTIMIZED}");
-                write_function(&mut own, unit.program, &scope, entry, &resumable, number);
-                giants.push(own);
-                resumed.insert(entry, resumable.labels);
-                continue;
-            }
-            if source.is_empty() {
-                source.push_str("#include \"recomp.h\"\n");
-            }
-            if included.insert(index) {
-                source.push_str(&include);
-            }
-            write_function(&mut source, unit.program, &scope, entry, &resumable, number);
+            let mut code = String::new();
+            write_function(&mut code, unit.program, &scope, entry, &resumable, number);
+            bodies.entry(place.file.clone()).or_insert_with(|| (include.clone(), BTreeMap::new())).1.insert(entry, code);
             resumed.insert(entry, resumable.labels);
-            size += function.instructions.len();
-            if size >= FILE_SIZE {
-                sources.push(std::mem::take(&mut source));
-                included.clear();
-                size = 0;
-            }
+            layout.insert(unit.module.unwrap_or_default(), key(entry, function.mode), place.clone());
         }
 
         // every label the host can resume at, preferring the func that starts there
         let mut entries: BTreeMap<u32, (String, u32)> = BTreeMap::new();
-        for (number, (&entry, function)) in functions.iter().enumerate() {
-            let owner = (name(&prefix, entry, function.mode == Mode::Thumb), number as u32);
+        for (&entry, function) in &functions {
+            let owner = (name(&prefix, entry, function.mode == Mode::Thumb), places[&entry].number);
             for &label in resumed.get(&entry).unwrap_or(&function.labels) {
                 let slot = entries.entry(key(label, function.mode)).or_insert_with(|| owner.clone());
                 if label == entry {
@@ -377,10 +369,12 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
             emit!(tables, "    {{0x{label:08X}u, {owner}}},");
         }
         emit!(tables, "}};\n");
-        write_origins(&mut tables, &mut origins, &prefix, unit.program, &functions, &entries);
-    }
-    if !source.is_empty() {
-        sources.push(source);
+        let count = places.values().map(|place| place.number as usize + 1).max().unwrap_or(0);
+        let mut rows: Vec<Option<(u32, &Function)>> = vec![None; count];
+        for (&entry, &function) in &functions {
+            rows[places[&entry].number as usize] = Some((entry, function));
+        }
+        write_origins(&mut tables, &mut origins, &prefix, unit.program, &rows, &entries);
     }
 
     emit!(tables, "RECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;");
@@ -397,9 +391,51 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
         emit!(header, "\n/* the generated functions the overrides replace. */\n\n{originals}");
         files.push(("overrides.h".to_owned(), header));
     }
-    files.extend(sources.into_iter().enumerate().map(|(i, source)| (format!("code{i:03}.c"), source)));
-    files.extend(giants.into_iter().enumerate().map(|(i, source)| (format!("{GIANT_FILE}{i:03}.c"), source)));
-    files
+    for (file, (include, functions)) in bodies {
+        let unoptimized = if file.starts_with(GIANT_FILE) { UNOPTIMIZED } else { "" };
+        let mut source = format!("#include \"recomp.h\"\n{include}{unoptimized}");
+        functions.values().for_each(|code| source.push_str(code));
+        files.push((file, source));
+    }
+    (files, layout)
+}
+
+/// where unit's funcs go, the place last gave each it has, a new one for the others
+/// a func GIANT instrs or more gets a file of its own, the others new files of about FILE_SIZE instrs
+/// a unit that kept under half its funcs starts over, numbers and files, so gaps don't pile up
+fn places(unit: &str, prefix: &str, functions: &BTreeMap<u32, &Function>, last: &Layout) -> BTreeMap<u32, Place> {
+    let giant = |function: &Function| function.instructions.len() >= GIANT;
+    // a place goes w/ the func, unless the func became giant or stopped being one
+    let kept = |entry: u32, function: &Function| {
+        let place = last.unit(unit)?.get(&key(entry, function.mode))?;
+        (place.file.starts_with(GIANT_FILE) == giant(function)).then(|| place.clone())
+    };
+    let keeping = functions.iter().filter(|&(&entry, &function)| kept(entry, function).is_some()).count();
+    let keep = keeping > 0 && keeping * 2 >= functions.len();
+    let mut places = BTreeMap::new();
+    if keep {
+        places.extend(functions.iter().filter_map(|(&entry, &function)| Some((entry, kept(entry, function)?))));
+    }
+    let mut next = places.values().map(|place: &Place| place.number + 1).max().unwrap_or(0);
+    let (mut file, mut size) = (None, 0);
+    for (&entry, &function) in functions {
+        if places.contains_key(&entry) {
+            continue;
+        }
+        let at = key(entry, function.mode);
+        let file = if giant(function) {
+            format!("{GIANT_FILE}_{prefix}{at:08X}.c")
+        } else {
+            if size >= FILE_SIZE {
+                (file, size) = (None, 0);
+            }
+            size += function.instructions.len();
+            file.get_or_insert_with(|| format!("code_{prefix}{at:08X}.c")).clone()
+        };
+        places.insert(entry, Place { number: next, file });
+        next += 1;
+    }
+    places
 }
 
 /// the stretches of code a func was made from, as runs of back to back instrs
@@ -427,14 +463,15 @@ fn write_origins(
     origins: &mut String,
     prefix: &str,
     program: &Program,
-    functions: &BTreeMap<u32, &Function>,
+    rows: &[Option<(u32, &Function)>],
     entries: &BTreeMap<u32, (String, u32)>,
 ) {
-    let count = functions.len();
+    let count = rows.len();
     emit!(tables, "RECOMP_HIDDEN uint8_t {prefix}recomp_stale[{}];", count.max(1));
-    let starts: Vec<String> = functions.keys().map(|entry| format!("0x{entry:08X}u")).collect();
+    let start = |row: &Option<(u32, &Function)>| row.map_or(recomp_abi::NO_START, |(entry, _)| entry);
+    let starts: Vec<String> = rows.iter().map(|row| format!("0x{:08X}u", start(row))).collect();
     emit!(tables, "RECOMP_HIDDEN uint32_t {prefix}recomp_starts[{}] = {{{}}};", count.max(1), starts.join(", "));
-    let spans: Vec<Vec<(u32, u32)>> = functions.values().map(|function| spans(program, function)).collect();
+    let spans: Vec<Vec<(u32, u32)>> = rows.iter().map(|row| row.map_or_else(Vec::new, |(_, function)| spans(program, function))).collect();
     let pieces = pieces(spans.iter().flatten().copied());
     if pieces.is_empty() {
         emit!(origins, "    {{0, 0, 0, 0, 0, 0, {prefix}recomp_stale, {prefix}recomp_starts}},");
@@ -449,9 +486,10 @@ fn write_origins(
         emit!(tables, "    {{0x{start:08X}u, 0x{end:08X}u, 0x{:016X}ull}},", hash.value());
     }
     emit!(tables, "}};");
+    // a number no func has gets a row w/o code, which never goes stale and starts nowhere
     let (mut made, mut runs) = (String::new(), Vec::new());
-    for (spans, entry) in spans.iter().zip(functions.keys()) {
-        emit!(made, "    {{{}, {}, 0x{entry:08X}u}},", runs.len(), spans.len());
+    for (spans, row) in spans.iter().zip(rows) {
+        emit!(made, "    {{{}, {}, 0x{:08X}u}},", runs.len(), spans.len(), start(row));
         for &(start, end) in spans {
             let first = pieces.partition_point(|&(piece, _)| piece < start);
             let last = pieces.partition_point(|&(piece, _)| piece < end);
@@ -628,7 +666,7 @@ mod tests {
     fn multiple_transfers_check_one_page_for_all_their_words() {
         // push {r4, r5, lr}, vpush {d8}, vpop {d8}, pop {r4, r5, pc}
         let files = files(&[0xE92D_4030, 0xED2D_8B02, 0xECBD_8B02, 0xE8BD_8030], &[]);
-        let code = &files["code000.c"];
+        let code = &files["code_00100000.c"];
         assert!(code.contains("mem_write_span(ctx, p, 12u)"));
         assert!(code.contains("store32(span + 8, reg14_);"));
         assert!(code.contains("mem_write_span(ctx, p, 8u)"));
@@ -636,7 +674,7 @@ mod tests {
         assert!(code.contains("next = load32(span + 8);"));
         assert!(code.contains("RETURN_TO_A(next);"));
 
-        compiles("transfers", &files, &["code000.c"]);
+        compiles("transfers", &files, &["code_00100000.c"]);
     }
 
     /// two loads and two stores off r4 share one look each way, b4 the first of them, then go thru the spans delta bytes in
@@ -645,7 +683,7 @@ mod tests {
         // ldr r0, [r4, #4], ldr r1, [r4, #8], str r0, [r4, #12],
         // strh r1, [r4, #16], bx lr
         let files = files(&[0xE594_0004, 0xE594_1008, 0xE584_000C, 0xE1C4_11B0, 0xE12F_FF1E], &[]);
-        let code = &files["code000.c"];
+        let code = &files["code_00100000.c"];
         let read = code.find("const uint8_t *hs0_ = mem_read_span(ctx, reg4_ + 0x4u, 8u);").expect("a look for the loads");
         let write = code.find("uint8_t *hs1_ = mem_write_span(ctx, reg4_ + 0xCu, 6u);").expect("a look for the stores");
         let first = code.find("SPAN_READ32(hs0_, 0, oa)").expect("the first load through it");
@@ -654,7 +692,7 @@ mod tests {
         assert!(code.contains("SPAN_WRITE32(hs1_, 0, oa, reg0_)"));
         assert!(code.contains("SPAN_WRITE16(hs1_, 4, oa, (uint16_t)reg1_)"));
 
-        compiles("hoist", &files, &["code000.c"]);
+        compiles("hoist", &files, &["code_00100000.c"]);
     }
 
     /// after an svc (the host ran it) the code goes on into the next instr, where the host comes back in if it stops instead
@@ -663,7 +701,7 @@ mod tests {
     fn an_svc_goes_on_to_the_next_instruction() {
         // svceq 0x28, svc 0x32, bx lr
         let plain = files(&[0x0F00_0028, 0xEF00_0032, 0xE12F_FF1E], &[]);
-        let code = &plain["code000.c"];
+        let code = &plain["code_00100000.c"];
         let conditional = code.find("SVC_TICK(0x00100004u, 0u);").expect("the first svc");
         let svc = code.find("SVC(0x00100008u, 0x32u);").expect("the second svc");
         let next = code.find("L_00100008:").expect("a label after it");
@@ -679,12 +717,12 @@ mod tests {
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
         let thumb: BTreeMap<String, String> = generate(&units, &[]).into_iter().collect();
-        assert!(thumb["code000.c"].contains("SVC_TICK(0x00100002u, 1u);"), "{}", thumb["code000.c"]);
+        assert!(thumb["code_00100001.c"].contains("SVC_TICK(0x00100002u, 1u);"), "{}", thumb["code_00100001.c"]);
 
         // svc 0x25, svc 0x14, bx lr, and the same in Thumb
         let mutex = files(&[0xEF00_0025, 0xEF00_0014, 0xE12F_FF1E], &[]);
-        assert!(mutex["code000.c"].contains("SVC_WAIT(0x00100004u, 0u);"), "{}", mutex["code000.c"]);
-        assert!(mutex["code000.c"].contains("SVC_RELEASE(0x00100008u, 0u);"), "{}", mutex["code000.c"]);
+        assert!(mutex["code_00100000.c"].contains("SVC_WAIT(0x00100004u, 0u);"), "{}", mutex["code_00100000.c"]);
+        assert!(mutex["code_00100000.c"].contains("SVC_RELEASE(0x00100008u, 0u);"), "{}", mutex["code_00100000.c"]);
         let program = Program {
             text: Segment { base: BASE, bytes: [0xDF25u16, 0xDF14, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect() },
             seeds: vec![(BASE | 1, Source::Entry)],
@@ -693,13 +731,13 @@ mod tests {
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
         let thumb_mutex: BTreeMap<String, String> = generate(&units, &[]).into_iter().collect();
-        assert!(thumb_mutex["code000.c"].contains("SVC_WAIT(0x00100002u, 1u);"), "{}", thumb_mutex["code000.c"]);
-        assert!(thumb_mutex["code000.c"].contains("SVC_RELEASE(0x00100004u, 1u);"), "{}", thumb_mutex["code000.c"]);
+        assert!(thumb_mutex["code_00100001.c"].contains("SVC_WAIT(0x00100002u, 1u);"), "{}", thumb_mutex["code_00100001.c"]);
+        assert!(thumb_mutex["code_00100001.c"].contains("SVC_RELEASE(0x00100004u, 1u);"), "{}", thumb_mutex["code_00100001.c"]);
 
-        compiles("svc", &plain, &["code000.c"]);
-        compiles("thumb-svc", &thumb, &["code000.c"]);
-        compiles("mutex-svc", &mutex, &["code000.c"]);
-        compiles("thumb-mutex-svc", &thumb_mutex, &["code000.c"]);
+        compiles("svc", &plain, &["code_00100000.c"]);
+        compiles("thumb-svc", &thumb, &["code_00100001.c"]);
+        compiles("mutex-svc", &mutex, &["code_00100000.c"]);
+        compiles("thumb-mutex-svc", &thumb_mutex, &["code_00100001.c"]);
     }
 
     /// a call checks where the callee came back to w/ one compare against its link (Thumb in bit 0)
@@ -708,7 +746,7 @@ mod tests {
     fn calls_compare_where_the_callee_came_back_to() {
         // bl BASE + 8, bx lr, bx lr
         let files = generated(&[]);
-        let code = &files["code000.c"];
+        let code = &files["code_00100000.c"];
         assert!(code.contains("uint32_t f_00100000(Context *ctx) {\n    STACK_CHECK();"));
         assert!(code.contains("CALL_RETURNING(f_00100008, 0x00100004u);"));
         assert!(code.contains("    TAIL_CALL(recomp_call);\n    RETURNED_ELSEWHERE();"));
@@ -724,9 +762,9 @@ mod tests {
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
         let thumb: BTreeMap<String, String> = generate(&units, &[]).into_iter().collect();
-        assert!(thumb["code000.c"].contains("CALL_RETURNING(t_00100006, (0x00100004u | 1));"), "{}", thumb["code000.c"]);
-        compiles("calls", &files, &["code000.c"]);
-        compiles("thumb-calls", &thumb, &["code000.c"]);
+        assert!(thumb["code_00100001.c"].contains("CALL_RETURNING(t_00100006, (0x00100004u | 1));"), "{}", thumb["code_00100001.c"]);
+        compiles("calls", &files, &["code_00100000.c"]);
+        compiles("thumb-calls", &thumb, &["code_00100001.c"]);
     }
 
     /// guest code run for real thru the tiniest host possible
@@ -1162,6 +1200,63 @@ mod tests {
         built.unwrap();
     }
 
+    /// files for ARM code at BASE, entered at each of entries, placed by last
+    fn laid(words: &[u32], entries: &[u32], last: &Layout) -> (BTreeMap<String, String>, Layout) {
+        let program = Program {
+            text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
+            seeds: entries.iter().map(|&entry| (entry, Source::Entry)).collect(),
+            slots: None,
+        };
+        let analysis = discover::analyze(&program);
+        let units = [Unit { module: None, program: &program, analysis: &analysis }];
+        let (files, layout) = generate_laid(&units, &[], last);
+        (files.into_iter().collect(), layout)
+    }
+
+    /// a func keeps its file and number from the last build, a new one gets a new file and the next number,
+    /// one that went leaves a row starting nowhere, and only the file of a changed func changes
+    #[test]
+    fn funcs_keep_their_places_from_the_last_build() {
+        // three funcs, mov r0, #n then bx lr, at BASE, BASE + 8 and BASE + 16
+        let (a, b, c) = (BASE, BASE + 8, BASE + 16);
+        let code = |n: u32| [0xE3A0_0000 | n, 0xE12F_FF1E];
+        let words = [code(1), code(2), code(3)].concat();
+        let (first, layout) = laid(&words[..4], &[a, b], &Layout::default());
+        assert_eq!(layout.unit("").unwrap().len(), 2);
+        assert_eq!(layout.unit("").unwrap()[&b], Place { number: 1, file: "code_00100000.c".to_owned() });
+
+        // C is new, in a file of its own w/ the next number, A and B's file is as it was
+        let (second, layout) = laid(&words, &[a, b, c], &layout);
+        assert_eq!(second["code_00100000.c"], first["code_00100000.c"]);
+        assert_eq!(layout.unit("").unwrap()[&c], Place { number: 2, file: "code_00100010.c".to_owned() });
+        assert!(second["code_00100010.c"].contains("STALE_CHECK(recomp_stale[2])"));
+
+        // C changes, only its file does
+        let changed = [code(1), code(2), code(4)].concat();
+        let (third, _) = laid(&changed, &[a, b, c], &layout);
+        assert_eq!(third["code_00100000.c"], first["code_00100000.c"]);
+        assert_ne!(third["code_00100010.c"], second["code_00100010.c"]);
+
+        // a func the last build had that's gone leaves its number unused, a row that starts nowhere
+        let mut gone = Layout::default();
+        for (entry, number, file) in [(a, 0, "code_00100000.c"), (b, 1, "code_00100000.c"), (BASE + 0x100, 2, "code_00100100.c"), (c, 3, "code_00100010.c")] {
+            gone.insert("", entry, Place { number, file: file.to_owned() });
+        }
+        let (fourth, layout) = laid(&changed, &[a, b, c], &gone);
+        assert!(fourth["code_00100010.c"].contains("STALE_CHECK(recomp_stale[3])"));
+        assert!(!layout.files().any(|file| file == "code_00100100.c") && !fourth.contains_key("code_00100100.c"));
+        let tables = &fourth["entries.c"];
+        assert!(tables.contains("recomp_starts[4] = {0x00100000u, 0x00100008u, 0xFFFFFFFFu, 0x00100010u};"), "{tables}");
+        assert!(tables.contains("    {2, 0, 0xFFFFFFFFu},"), "{tables}");
+        compiles("laid", &fourth, &["code_00100000.c", "code_00100010.c", "entries.c"]);
+
+        // a layout that keeps under half the funcs starts over
+        let mut few = Layout::default();
+        few.insert("", c, Place { number: 7, file: "code_00100010.c".to_owned() });
+        let (_, fresh) = laid(&changed, &[a, b, c], &few);
+        assert_eq!(fresh.unit("").unwrap()[&c].number, 2);
+    }
+
     /// a func of GIANT instrs gets a file of its own, past the header, that turns optimizing off for gcc and clang,
     /// the small func it calls stays in a file the usual way, and both compile w/ either
     #[test]
@@ -1171,23 +1266,25 @@ mod tests {
         words.extend(std::iter::repeat_n(0xE280_0001, GIANT - 1));
         words.extend([0xE12F_FF1E, 0xE12F_FF1E]);
         let files = files(&words, &[]);
-        let giant = &files["giant000.c"];
+        let giant = &files["giant_00100000.c"];
         let after = |text: &str| giant.find(text).unwrap_or_else(|| panic!("{text} in the giant's file"));
         assert!(after("#include \"functions.h\"") < after("#pragma clang optimize off"));
         assert!(after("#pragma GCC optimize (\"O0\")") < after("uint32_t f_00100000(Context *ctx) {"));
-        let callee = format!("uint32_t f_{:08X}(Context *ctx) {{", BASE + 4 * (GIANT as u32 + 1));
-        assert!(!giant.contains(&callee) && files["code000.c"].contains(&callee));
-        assert!(!files["code000.c"].contains("optimize"));
-        assert!(!files.contains_key("giant001.c"));
+        let at = BASE + 4 * (GIANT as u32 + 1);
+        let (callee, small) = (format!("uint32_t f_{at:08X}(Context *ctx) {{"), format!("code_{at:08X}.c"));
+        assert!(!giant.contains(&callee) && files[&small].contains(&callee));
+        assert!(!files[&small].contains("optimize"));
+        assert_eq!(files.keys().filter(|name| name.ends_with(".c") && name.as_str() != "entries.c").count(), 2);
 
-        compiles("giant", &files, &["giant000.c", "code000.c"]);
+        let sources = ["giant_00100000.c", small.as_str()];
+        compiles("giant", &files, &sources);
         if crate::compile::Compiler::new("clang", &[]).runs() {
             let dir = std::env::temp_dir().join(format!("3dsrecomp-giant-clang-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             for (name, text) in &files {
                 std::fs::write(dir.join(name), text).unwrap();
             }
-            let sources = ["giant000.c".to_owned(), "code000.c".to_owned()];
+            let sources = sources.map(str::to_owned);
             let clang = crate::compile::Compiler::new("clang", &[]);
             let built = crate::compile::objects(&clang, &dir, &sources, &|_, _| true, crate::compile::Pace::Full);
             std::fs::remove_dir_all(&dir).ok();
@@ -1200,7 +1297,7 @@ mod tests {
     fn functions_say_what_they_were_made_from() {
         // bl BASE + 8, bx lr, then the callee, bx lr
         let files = generated(&[]);
-        let code = &files["code000.c"];
+        let code = &files["code_00100000.c"];
         assert!(code.contains("if (LIKELY(target == recomp_starts[0])) goto L_00100000;\n    STALE_CHECK(recomp_stale[0])"));
         assert!(code.contains("STALE_CHECK(recomp_stale[1])"));
         assert!(files["entries.c"].contains("uint32_t recomp_starts[2] = {0x00100000u, 0x00100008u};"));
@@ -1213,7 +1310,7 @@ mod tests {
         assert!(tables.contains("static const Run origin_runs[] = {\n    {0, 1},\n    {1, 2},\n};"), "{tables}");
         assert!(tables.contains("RECOMP_EXPORT const Origins recomp_origins[] = {\n    {2, 2, origin_pieces, origin_functions, origin_runs, origin_owners, recomp_stale, recomp_starts},"));
 
-        compiles("origins", &files, &["code000.c", "entries.c"]);
+        compiles("origins", &files, &["code_00100000.c", "entries.c"]);
     }
 
     /// code several funcs hold gets cut where any of them starts or ends, each func's code is whole pieces
@@ -1223,9 +1320,9 @@ mod tests {
         assert_eq!(pieces, [(0x100, 0x110), (0x110, 0x118), (0x118, 0x120), (0x120, 0x130), (0x200, 0x204)]);
     }
 
-    /// a file w/ funcs from the exe and a module declares what both use
+    /// each unit's funcs go in files of its own, named for the unit, which declare what it uses
     #[test]
-    fn units_that_share_a_file_compile() {
+    fn each_unit_gets_files_of_its_own() {
         let program = Program {
             text: Segment { base: BASE, bytes: [0xEB00_0000u32, 0xE12F_FF1E, 0xE12F_FF1E].iter().flat_map(|w| w.to_le_bytes()).collect() },
             seeds: vec![(BASE, Source::Entry)],
@@ -1238,13 +1335,14 @@ mod tests {
             Unit { module: Some("Second"), program: &program, analysis: &analysis },
         ];
         let files: BTreeMap<String, String> = generate(&units, &[]).into_iter().collect();
-        let code = &files["code000.c"];
-        assert!(code.contains("#include \"m001_functions.h\"") && code.contains("#include \"m002_functions.h\""));
+        let code = &files["code_m002_00100000.c"];
+        assert!(code.contains("#include \"m002_functions.h\"") && !code.contains("#include \"m001_functions.h\""));
+        assert!(files["code_m001_00100000.c"].contains("#include \"m001_functions.h\""));
         assert!(code.contains("STALE_CHECK(m002_recomp_stale[1])"));
         assert!(code.contains("if (LIKELY(target == (module_base + m002_recomp_starts[1])))"));
         assert!(files["entries.c"].contains("{2, 2, m002_origin_pieces, m002_origin_functions, m002_origin_runs, m002_origin_owners, m002_recomp_stale, m002_recomp_starts},"));
 
-        compiles("units", &files, &["code000.c", "entries.c"]);
+        compiles("units", &files, &["code_00100000.c", "code_m001_00100000.c", "code_m002_00100000.c", "entries.c"]);
     }
 
     #[test]
@@ -1283,7 +1381,7 @@ RECOMP_OVERRIDE(0x00100008) {
 "#
             .to_owned(),
         );
-        compiles("overrides", &files, &["code000.c", "override.c"]);
+        compiles("overrides", &files, &["code_00100000.c", "override.c"]);
     }
 
     #[test]
@@ -1295,7 +1393,7 @@ RECOMP_OVERRIDE(0x00100008) {
             original: "original_0x00100008".to_owned(),
         };
         let files = generated(std::slice::from_ref(&replaced));
-        let code = &files["code000.c"];
+        let code = &files["code_00100000.c"];
         assert!(code.contains("CALL_RETURNING(override_0x00100008, 0x00100004u);"));
         assert!(files["functions.h"].contains("uint32_t override_0x00100008(Context *ctx);"));
         assert!(files["entries.c"].contains("{0x00100008u, override_0x00100008},"));
@@ -1306,7 +1404,7 @@ RECOMP_OVERRIDE(0x00100008) {
 
         // no overrides, nothing changes
         let plain = generated(&[]);
-        assert!(plain["code000.c"].contains("CALL_RETURNING(f_00100008, 0x00100004u);"));
+        assert!(plain["code_00100000.c"].contains("CALL_RETURNING(f_00100008, 0x00100004u);"));
         assert!(!plain.contains_key("overrides.h"));
     }
 }
