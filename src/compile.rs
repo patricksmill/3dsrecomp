@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// floats must round exactly like the interpreter, so nothing gets fused into a multiply add
 const FLAGS: &[&str] = &["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"];
@@ -14,14 +15,45 @@ const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden"];
 /// gcc collects garbage way less often on a box w/ lots of RAM, then one generated file peaked at 7.8 GB instead of 4.8
 const GCC_FLAGS: &[&str] = &["--param", "ggc-min-expand=20", "--param", "ggc-min-heapsize=65536"];
 
-/// roughly how many bytes a compiler peaks at per byte of generated C, gcc 16 w/ a whole file of funcs in memory took ~450 for a 2.9 MB one
-const MEMORY_PER_BYTE: u64 = 600;
+/// roughly how many bytes a compiler peaks at per byte of generated C, w/ room to spare. on Kid Icarus's code gcc 16 w/ GCC_FLAGS
+/// took 146 for a 1.2 MB file, the usual size, and 234 for its biggest, 4.3 MB, clang 22 ~155 for both. 600 kept a box w/ 8 GB
+/// compiling the biggest files one at a time
+const MEMORY_PER_BYTE: u64 = 300;
 
 /// memory to leave for everything else
 const RESERVE: u64 = 1 << 30;
 
 /// what progress hears after each file (done, total), answers whether to go on
 pub type Progress<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
+
+/// how hard compiling pushes the computer
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Pace<'a> {
+    /// a compiler per core, at normal priority
+    #[default]
+    Full,
+    /// compilers below normal priority, one per core but for a core left free while playing says a game
+    /// is being played, or always w/o it. the free core's compiler finishes its file first, and starts
+    /// again within a second of the game stopping
+    Background { playing: Option<&'a AtomicBool> },
+}
+
+impl Pace<'_> {
+    fn background(&self) -> bool {
+        matches!(self, Pace::Background { .. })
+    }
+
+    /// should the compiler of the last core leave it free for now
+    fn spare(&self) -> bool {
+        match self {
+            Pace::Full => false,
+            Pace::Background { playing } => playing.is_none_or(|playing| playing.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// how often the compiler of a core left free looks whether it can have it back
+const SPARE_CHECK: Duration = Duration::from_secs(1);
 
 /// a C compiler, the program plus args that go first (none for gcc, cc for zig, whose compiler is zig cc)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,17 +187,9 @@ pub fn check(given: Option<&Compiler>) -> Result<Compiler, String> {
     Err(format!("there is no C compiler ({name}), {suggestion}, or name it in CC"))
 }
 
-/// compiles sources (names inside dir) and links them into library, telling progress after each one
-/// in the background compilers run below normal priority and leave a core
-pub fn compile(
-    compiler: &Compiler,
-    dir: &Path,
-    sources: &[String],
-    library: &Path,
-    progress: Progress,
-    background: bool,
-) -> Result<(), String> {
-    shared(compiler, &objects(compiler, dir, sources, progress, background)?, library)
+/// compiles sources (names inside dir) at pace and links them into library, telling progress after each one
+pub fn compile(compiler: &Compiler, dir: &Path, sources: &[String], library: &Path, progress: Progress, pace: Pace) -> Result<(), String> {
+    shared(compiler, &objects(compiler, dir, sources, progress, pace)?, library)
 }
 
 /// compiles sources (names inside dir) each into an object next to it, stopping when progress says so
@@ -176,11 +200,10 @@ pub fn objects(
     dir: &Path,
     sources: &[String],
     progress: Progress,
-    background: bool,
+    pace: Pace,
 ) -> Result<Vec<PathBuf>, String> {
     let gcc = compiler.is_gcc();
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = if background { cores.saturating_sub(1).max(1) } else { cores };
+    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let budget = spare_memory().map(|spare| spare.saturating_sub(RESERVE));
     let needs: Vec<u64> =
         sources.iter().map(|source| std::fs::metadata(dir.join(source)).map_or(0, |m| m.len()) * MEMORY_PER_BYTE).collect();
@@ -195,8 +218,11 @@ pub fn objects(
     let stopped = AtomicBool::new(false);
     let failures = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..jobs {
-            scope.spawn(|| loop {
+        for worker in 0..jobs {
+            // the last core's compiler, the one a game being played gets, unless it's the only one
+            let spare = worker > 0 && worker == jobs - 1;
+            let (state, freed, done, stopped, failures, order, needs) = (&state, &freed, &done, &stopped, &failures, &order, &needs);
+            scope.spawn(move || loop {
                 let index = {
                     let mut state = state.lock().unwrap();
                     loop {
@@ -205,18 +231,19 @@ pub fn objects(
                             break None;
                         }
                         let index = order[next];
-                        if running == 0 || budget.is_none_or(|budget| using + needs[index] <= budget) {
+                        let held = spare && pace.spare();
+                        if !held && (running == 0 || budget.is_none_or(|budget| using + needs[index] <= budget)) {
                             *state = (next + 1, using + needs[index], running + 1);
                             break Some(index);
                         }
-                        state = freed.wait(state).unwrap();
+                        state = if held { freed.wait_timeout(state, SPARE_CHECK).unwrap().0 } else { freed.wait(state).unwrap() };
                     }
                 };
                 let Some(index) = index else { break };
                 let source = &sources[index];
                 let path = dir.join(source);
                 let mut command = compiler.command();
-                if background {
+                if pace.background() {
                     lower(&mut command);
                 }
                 let status = command
@@ -365,8 +392,36 @@ mod tests {
         let length: usize = sources.iter().map(|source| dir.join(source).with_extension("o").as_os_str().len() + 1).sum();
         assert!(length > 32_767, "the whole paths would not fit on a command line on Windows");
         let library = dir.join(if cfg!(windows) { "many.dll" } else { "libmany.so" });
-        compile(&compiler, &dir, &sources, &library, &|_, _| true, false).unwrap();
+        compile(&compiler, &dir, &sources, &library, &|_, _| true, Pace::Full).unwrap();
         assert!(library.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// a core gets left free while a game is played, always w/o word of one, and never at full pace
+    #[test]
+    fn a_core_is_left_free_only_while_playing() {
+        let playing = AtomicBool::new(true);
+        let pace = Pace::Background { playing: Some(&playing) };
+        assert!(pace.spare() && pace.background());
+        playing.store(false, Ordering::Relaxed);
+        assert!(!pace.spare() && pace.background());
+        assert!(Pace::Background { playing: None }.spare());
+        assert!(!Pace::Full.spare() && !Pace::Full.background());
+    }
+
+    /// the files all get compiled w/ a core left free, the others taking its share
+    #[test]
+    fn a_build_leaving_a_core_free_finishes() {
+        let Some(compiler) = Compiler::find() else { return };
+        let dir = std::env::temp_dir().join(format!("3dsrecomp spare {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sources: Vec<String> = (0..24).map(|i| format!("code{i:03}.c")).collect();
+        for (i, source) in sources.iter().enumerate() {
+            std::fs::write(dir.join(source), format!("int f{i}(void) {{ return {i}; }}\n")).unwrap();
+        }
+        let playing = AtomicBool::new(true);
+        let objects = objects(&compiler, &dir, &sources, &|_, _| true, Pace::Background { playing: Some(&playing) }).unwrap();
+        assert!(objects.iter().all(|object| object.exists()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
