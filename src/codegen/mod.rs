@@ -876,7 +876,7 @@ mod tests {
         let sources: Vec<String> = files.iter().map(|(name, _)| name.clone()).filter(|name| name.ends_with(".c")).collect();
         let path = dir.join(recomp_abi::library_name(1));
         let compiler = crate::compile::check(None).expect("a C compiler");
-        crate::compile::compile(&compiler, &dir, &sources, &path, &|_, _| true, false).unwrap();
+        crate::compile::compile(&compiler, &dir, &sources, &path, &|_, _| true, crate::compile::Pace::Full).unwrap();
         let library = recomp_abi::Library::open(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         library
@@ -1132,7 +1132,7 @@ mod tests {
         }
         let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
         let compiler = crate::compile::check(None).expect("a C compiler");
-        let built = crate::compile::objects(&compiler, &dir, &sources, &|_, _| true, false);
+        let built = crate::compile::objects(&compiler, &dir, &sources, &|_, _| true, crate::compile::Pace::Full);
         std::fs::remove_dir_all(&dir).ok();
         built.unwrap();
     }

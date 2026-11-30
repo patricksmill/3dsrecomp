@@ -40,8 +40,8 @@ pub struct Options<'a> {
     pub mods: Mods<'a>,
     /// the C compiler, whatever CC names or the first one around
     pub compiler: Option<compile::Compiler>,
-    /// compile below normal priority and leave a core free, for when you're playing meanwhile
-    pub background: bool,
+    /// how hard compiling pushes the computer, see compile::Pace
+    pub pace: compile::Pace<'a>,
 }
 
 /// the title's code as C
@@ -195,7 +195,7 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
         events(Event::Compiled { done, total });
         !stopped()
     };
-    compile::compile(&compiler, &generated.dir, &generated.sources, &library, &progress, options.background)?;
+    compile::compile(&compiler, &generated.dir, &generated.sources, &library, &progress, options.pace)?;
     events(Event::Built { library: library.clone(), took: start.elapsed() });
     if options.dir.is_some() {
         return Ok(library);
