@@ -20,6 +20,18 @@ const GCC_FLAGS: &[&str] = &["--param", "ggc-min-expand=20", "--param", "ggc-min
 /// compiling the biggest files one at a time
 const MEMORY_PER_BYTE: u64 = 300;
 
+/// a giant func's file (see codegen's GIANT) compiled w/o optimizing goes by its own measure: gcc 16 at -O0 peaked
+/// at ~500 bytes per byte for the biggest, 1.47 GB for 4.3 MB, but 563 MB for one of 400 KB, so each gets a floor too
+const GIANT_MEMORY_PER_BYTE: u64 = 500;
+const GIANT_MEMORY_FLOOR: u64 = 640 << 20;
+
+/// roughly the most memory compiling the file at path takes
+fn memory_needed(path: &Path) -> u64 {
+    let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+    let giant = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(crate::codegen::GIANT_FILE));
+    if giant { (bytes * GIANT_MEMORY_PER_BYTE).max(GIANT_MEMORY_FLOOR) } else { bytes * MEMORY_PER_BYTE }
+}
+
 /// memory to leave for everything else
 const RESERVE: u64 = 1 << 30;
 
@@ -205,8 +217,7 @@ pub fn objects(
     let gcc = compiler.is_gcc();
     let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let budget = spare_memory().map(|spare| spare.saturating_sub(RESERVE));
-    let needs: Vec<u64> =
-        sources.iter().map(|source| std::fs::metadata(dir.join(source)).map_or(0, |m| m.len()) * MEMORY_PER_BYTE).collect();
+    let needs: Vec<u64> = sources.iter().map(|source| memory_needed(&dir.join(source))).collect();
     // biggest first, so none of them starts last and holds the others up
     let mut order: Vec<usize> = (0..sources.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(needs[i]));
@@ -422,6 +433,21 @@ mod tests {
         let playing = AtomicBool::new(true);
         let objects = objects(&compiler, &dir, &sources, &|_, _| true, Pace::Background { playing: Some(&playing) }).unwrap();
         assert!(objects.iter().all(|object| object.exists()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// a giant func's file, compiled w/o optimizing, gets more memory per byte and a floor
+    #[test]
+    fn a_giant_files_memory_goes_by_its_own_measure() {
+        let dir = std::env::temp_dir().join(format!("3dsrecomp memory {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (code, small, big) = (dir.join("code000.c"), dir.join("giant000.c"), dir.join("giant001.c"));
+        std::fs::write(&code, vec![b' '; 1 << 20]).unwrap();
+        std::fs::write(&small, vec![b' '; 1 << 10]).unwrap();
+        std::fs::write(&big, vec![b' '; 4 << 20]).unwrap();
+        assert_eq!(memory_needed(&code), (1 << 20) * MEMORY_PER_BYTE);
+        assert_eq!(memory_needed(&small), GIANT_MEMORY_FLOOR);
+        assert_eq!(memory_needed(&big), (4 << 20) * GIANT_MEMORY_PER_BYTE);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -29,6 +29,10 @@ or writes the fields after `ticks`.
 - `entries.c`, which holds the tables described below;
 - one header per program, with the prototypes of its functions;
 - `code000.c`, `code001.c` and so on, which hold the functions;
+- `giant000.c`, `giant001.c` and so on, one per function of 2,000
+  instructions or more. Each turns optimizing off for that function with a
+  pragma that gcc and clang read, since optimizing one that big takes longer
+  than the rest of the build;
 - `<program id>.so`, all of the above compiled. The name is 16 uppercase hex
   digits, for example `000400000011C500.so`. On Windows it is a `.dll`, and
   on macOS a `.dylib`.

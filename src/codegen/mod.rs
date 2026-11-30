@@ -138,6 +138,21 @@ fn jump(out: &mut String, scope: &Scope, target: u32, thumb: bool) -> bool {
 /// gcc keeps a whole file in memory and 20k instr files ate 7.8 GB, yikes
 const FILE_SIZE: usize = 5_000;
 
+/// funcs of this many instrs or more get a file of their own, compiled w/o optimizing (UNOPTIMIZED)
+/// optimizing takes time that grows faster than a func does: on Kid Icarus, gcc -O2 took 2 s for a func
+/// of 2,500 lines of C, 11 s for 10,000 (~2,000 instrs) and ~115 s for the file of its biggest, 20,000 instrs,
+/// which alone outlasted the rest of a build. funcs this big ran under 0.1% of an air battle's instrs
+const GIANT: usize = 2_000;
+
+/// what a giant func's file is called, w/ a number after it, so compiling knows it's one
+pub const GIANT_FILE: &str = "giant";
+
+/// what a giant func's file says before it, to compile it w/o optimizing whatever -O the compiler got
+/// the header's inline helpers before it stay optimized. clang's optnone is near -O0's speed to compile,
+/// gcc's optimize attribute is slower but still a fraction of -O2
+const UNOPTIMIZED: &str = "/* a func too big to optimize in reasonable time, see GIANT in 3dsrecomp's codegen */\n\
+#if defined(__clang__)\n#pragma clang optimize off\n#elif defined(__GNUC__)\n#pragma GCC optimize (\"O0\")\n#endif\n\n";
+
 /// up to this many instrs a func another one holds still gets its own func
 const OWN_FUNCTION: usize = 128;
 
@@ -203,6 +218,8 @@ pub struct Unit<'a> {
 pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)> {
     let mut files = vec![("recomp.h".to_owned(), HEADER.to_owned())];
     let mut sources: Vec<String> = Vec::new();
+    // funcs of GIANT instrs or more, each a file of its own
+    let mut giants: Vec<String> = Vec::new();
     let mut source = String::new();
     // headers the current file includes
     let mut included = BTreeSet::new();
@@ -266,12 +283,6 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
         // each func's labels plus the ones after what it interprets
         let mut resumed: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         for (number, (&entry, function)) in functions.iter().enumerate() {
-            if source.is_empty() {
-                source.push_str("#include \"recomp.h\"\n");
-            }
-            if included.insert(index) {
-                source.push_str(&include);
-            }
             // written once to see what goes to the interpreter (the code can stop after any of those)
             // then again w/ a label after each, where the host comes back in
             // plus the loads, stores and where each instr's C sits, which the shared page table looks come from
@@ -307,6 +318,19 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
                 accesses: &accesses,
                 plan: Some(&plan),
             };
+            if function.instructions.len() >= GIANT {
+                let mut own = format!("#include \"recomp.h\"\n{include}{UNOPTIMIZED}");
+                write_function(&mut own, unit.program, &scope, entry, &resumable, number);
+                giants.push(own);
+                resumed.insert(entry, resumable.labels);
+                continue;
+            }
+            if source.is_empty() {
+                source.push_str("#include \"recomp.h\"\n");
+            }
+            if included.insert(index) {
+                source.push_str(&include);
+            }
             write_function(&mut source, unit.program, &scope, entry, &resumable, number);
             resumed.insert(entry, resumable.labels);
             size += function.instructions.len();
@@ -374,6 +398,7 @@ pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)>
         files.push(("overrides.h".to_owned(), header));
     }
     files.extend(sources.into_iter().enumerate().map(|(i, source)| (format!("code{i:03}.c"), source)));
+    files.extend(giants.into_iter().enumerate().map(|(i, source)| (format!("{GIANT_FILE}{i:03}.c"), source)));
     files
 }
 
@@ -1135,6 +1160,39 @@ mod tests {
         let built = crate::compile::objects(&compiler, &dir, &sources, &|_, _| true, crate::compile::Pace::Full);
         std::fs::remove_dir_all(&dir).ok();
         built.unwrap();
+    }
+
+    /// a func of GIANT instrs gets a file of its own, past the header, that turns optimizing off for gcc and clang,
+    /// the small func it calls stays in a file the usual way, and both compile w/ either
+    #[test]
+    fn a_giant_function_gets_an_unoptimized_file_of_its_own() {
+        // bl to the callee past it, GIANT - 1 adds, bx lr, then the callee, bx lr
+        let mut words = vec![0xEB00_0000 | GIANT as u32];
+        words.extend(std::iter::repeat_n(0xE280_0001, GIANT - 1));
+        words.extend([0xE12F_FF1E, 0xE12F_FF1E]);
+        let files = files(&words, &[]);
+        let giant = &files["giant000.c"];
+        let after = |text: &str| giant.find(text).unwrap_or_else(|| panic!("{text} in the giant's file"));
+        assert!(after("#include \"functions.h\"") < after("#pragma clang optimize off"));
+        assert!(after("#pragma GCC optimize (\"O0\")") < after("uint32_t f_00100000(Context *ctx) {"));
+        let callee = format!("uint32_t f_{:08X}(Context *ctx) {{", BASE + 4 * (GIANT as u32 + 1));
+        assert!(!giant.contains(&callee) && files["code000.c"].contains(&callee));
+        assert!(!files["code000.c"].contains("optimize"));
+        assert!(!files.contains_key("giant001.c"));
+
+        compiles("giant", &files, &["giant000.c", "code000.c"]);
+        if crate::compile::Compiler::new("clang", &[]).runs() {
+            let dir = std::env::temp_dir().join(format!("3dsrecomp-giant-clang-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for (name, text) in &files {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+            let sources = ["giant000.c".to_owned(), "code000.c".to_owned()];
+            let clang = crate::compile::Compiler::new("clang", &[]);
+            let built = crate::compile::objects(&clang, &dir, &sources, &|_, _| true, crate::compile::Pace::Full);
+            std::fs::remove_dir_all(&dir).ok();
+            built.unwrap();
+        }
     }
 
     /// every func checks its stale flag first, the tables say what it came from, a span per run of instrs and their bytes' hash
