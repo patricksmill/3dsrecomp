@@ -38,8 +38,21 @@ pub const STOPPED: u32 = u32::MAX;
 /// way more than 2048 guest calls, as deep as older versions went
 pub const STACK: usize = 1 << 20;
 
-/// where `3dsrecomp build` drops libs for hosts to find, one per title, in the system's app data dir
+/// the folder a host chose for libs in place of the app data dir's, see set_library_dir
+static LIBRARY_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// has libs installed to and found in dir, and the hints beside them, in place of the system's app data dir.
+/// for a host that keeps everything in one folder of its own (a portable copy), set once before anything looks;
+/// false when a dir was set already, which stays
+pub fn set_library_dir(dir: PathBuf) -> bool {
+    LIBRARY_DIR.set(dir).is_ok()
+}
+
+/// where `3dsrecomp build` drops libs for hosts to find, one per title: the host's dir when it set one, else in the system's app data dir
 pub fn library_dir() -> Option<PathBuf> {
+    if let Some(dir) = LIBRARY_DIR.get() {
+        return Some(dir.clone());
+    }
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) {
         var("APPDATA")
@@ -557,6 +570,20 @@ mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
     use std::process::Command;
+
+    #[test]
+    fn a_host_s_library_dir_wins_and_stays() {
+        let dir = std::env::temp_dir().join(format!("recomp-abi-library-dir-{}", std::process::id()));
+        assert!(set_library_dir(dir.clone()));
+        assert!(!set_library_dir(PathBuf::from("elsewhere")), "the first one stays");
+        assert_eq!(library_dir(), Some(dir.clone()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(installed(0x0004_0000_0003_0100), None);
+        let lib = dir.join(library_name(0x0004_0000_0003_0100));
+        std::fs::write(&lib, b"").unwrap();
+        assert_eq!(installed(0x0004_0000_0003_0100), Some(lib));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// prints the header's layout the way the lines below expect
     const LAYOUT: &str = r#"
