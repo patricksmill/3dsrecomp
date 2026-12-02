@@ -237,13 +237,27 @@ pub fn objects(compiler: &Compiler, dir: &Path, sources: &[String], progress: Pr
     objects_reusing(compiler, dir, sources, progress, pace).map(|(objects, _)| objects)
 }
 
-/// the flags compiler compiles w/, and what goes in every stamp: its name and version and those flags
+/// the flags compiler compiles w/, and what goes in every stamp: which compiler it is and those flags
 fn compiling(compiler: &Compiler) -> (Vec<&'static str>, String) {
     let version = compiler.version();
     let gcc = version.contains("Free Software Foundation");
     let flags: Vec<&str> = [FLAGS, if gcc { GCC_FLAGS } else { &[] }, if cfg!(windows) { &[][..] } else { UNIX_FLAGS }].concat();
-    let compiling = format!("{}\n{version}\n{}", compiler.describe(), flags.join(" "));
+    let compiling = format!("{}\n{}", identity(compiler, &version), flags.join(" "));
     (flags, compiling)
+}
+
+/// which compiler it is, by its program's name, its leading args and its version, not the folder it's in,
+/// so the same Zig downloaded into another folder (a portable copy's, a launcher's) uses the objects again.
+/// clang's version names its folder, that line goes. one that gives no version is known by its whole path
+fn identity(compiler: &Compiler, version: &str) -> String {
+    let version: Vec<&str> = version.lines().filter(|line| !line.trim_start().starts_with("InstalledDir:")).collect();
+    let version = version.join("\n");
+    if version.trim().is_empty() {
+        return format!("{}\n", compiler.describe());
+    }
+    let name = compiler.program.file_name().map_or_else(|| compiler.program.display().to_string(), |name| name.to_string_lossy().into_owned());
+    let named = std::iter::once(name).chain(compiler.leading.iter().cloned()).collect::<Vec<_>>().join(" ");
+    format!("{named}\n{version}")
 }
 
 /// what linking sources would make, w/o compiling anything: a key, the same for the same sources, headers,
@@ -557,6 +571,20 @@ mod tests {
         let objects = objects(&compiler, &dir, &sources, &|_, _| true, Pace::Background { playing: Some(&playing) }).unwrap();
         assert!(objects.iter().all(|object| object.exists()));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// the stamps know a compiler by what it is, so another folder's copy of it reuses the objects
+    #[test]
+    fn the_same_compiler_in_another_folder_is_the_same_compiler() {
+        let here = Compiler::new("/a/UserData/tools/zig-0.17.0/zig", &["cc"]);
+        let there = Compiler::new("/b/launcher/tools/zig-0.17.0/zig", &["cc"]);
+        let version = |dir: &str| format!("clang version 20.1.2\nTarget: x86_64-unknown-linux\nThread model: posix\nInstalledDir: {dir}\n");
+        assert_eq!(identity(&here, &version("/a/UserData/tools/zig-0.17.0")), identity(&there, &version("/b/launcher/tools/zig-0.17.0")));
+        // another version, or zig asked for something else, isn't
+        assert_ne!(identity(&here, &version("/a")), identity(&there, "clang version 21.0.0\n"));
+        assert_ne!(identity(&here, "v"), identity(&Compiler::new("/a/UserData/tools/zig-0.17.0/zig", &["c++"]), "v"));
+        // w/ no version to tell them apart, where they are does
+        assert_ne!(identity(&here, ""), identity(&there, ""));
     }
 
     /// a build again compiles only the files whose source or included header changed, a prototype header aside,
