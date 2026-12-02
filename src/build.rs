@@ -215,6 +215,20 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
     }
     let program_id = generated.title.program_id();
     let library = generated.dir.join(abi::library_name(program_id));
+    let plan = compile::plan(&compiler, &generated.dir, &generated.sources);
+    if options.dir.is_none() {
+        if let Some(installed) = kept(program_id, plan.key) {
+            events(Event::Note("nothing the library is made from changed since it was installed, so it stays".to_owned()));
+            events(Event::Installed(installed.clone()));
+            return Ok(installed);
+        }
+    }
+    let total = generated.sources.len();
+    if !plan.stale.is_empty() && plan.stale.len() < total {
+        let shown = plan.stale.iter().take(STALE_SHOWN).cloned().collect::<Vec<_>>().join(" ");
+        let more = if plan.stale.len() > STALE_SHOWN { format!(" and {} more", plan.stale.len() - STALE_SHOWN) } else { String::new() };
+        events(Event::Note(format!("{} of {total} files changed since they were last compiled, {shown}{more}", plan.stale.len())));
+    }
     let start = Instant::now();
     let progress = |done, total| {
         events(Event::Compiled { done, total });
@@ -229,8 +243,29 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
         return Ok(library);
     }
     let installed = install(&library, program_id)?;
+    if let Err(error) = std::fs::write(key_path(&installed), format!("{:016X}\n", plan.key)) {
+        events(Event::Note(format!("what the library was made from can't be kept, the next build links it again, {error}")));
+    }
     events(Event::Installed(installed.clone()));
     Ok(installed)
+}
+
+/// how many of the files that changed a build names
+const STALE_SHOWN: usize = 12;
+
+/// where the key of what an installed lib was linked from is kept, next to it (see compile::Plan)
+pub fn key_path(library: &Path) -> PathBuf {
+    let mut name = library.as_os_str().to_owned();
+    name.push(".built");
+    PathBuf::from(name)
+}
+
+/// the title's installed lib, when it was linked from what key says, so building it again would make the same lib
+/// a lib installed w/o a key, by an older build or by hand, is never taken for one
+fn kept(program_id: u64, key: u64) -> Option<PathBuf> {
+    let library = abi::library_dir()?.join(abi::library_name(program_id));
+    let kept = std::fs::read_to_string(key_path(&library)).ok()?;
+    (library.is_file() && kept.trim() == format!("{key:016X}")).then_some(library)
 }
 
 /// takes in where the emu had to interpret the title's last lib (it only ever ran code)
@@ -337,6 +372,8 @@ pub fn install(library: &Path, program_id: u64) -> Result<PathBuf, String> {
     let dir = abi::library_dir().ok_or("there is no place to install the library")?;
     let target = dir.join(abi::library_name(program_id));
     let partial = target.with_extension(format!("{}.new", std::env::consts::DLL_EXTENSION));
+    // the old lib's key goes first, so it's never taken for the new lib's, or for an old one put back
+    let _ = std::fs::remove_file(key_path(&target));
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::copy(library, &partial))
         .and_then(|_| step_aside(&target))
