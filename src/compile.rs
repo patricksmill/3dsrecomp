@@ -237,12 +237,44 @@ pub fn objects(compiler: &Compiler, dir: &Path, sources: &[String], progress: Pr
     objects_reusing(compiler, dir, sources, progress, pace).map(|(objects, _)| objects)
 }
 
-/// objects, plus how many of them it used again
-fn objects_reusing(compiler: &Compiler, dir: &Path, sources: &[String], progress: Progress, pace: Pace) -> Result<(Vec<PathBuf>, usize), String> {
+/// the flags compiler compiles w/, and what goes in every stamp: its name and version and those flags
+fn compiling(compiler: &Compiler) -> (Vec<&'static str>, String) {
     let version = compiler.version();
     let gcc = version.contains("Free Software Foundation");
     let flags: Vec<&str> = [FLAGS, if gcc { GCC_FLAGS } else { &[] }, if cfg!(windows) { &[][..] } else { UNIX_FLAGS }].concat();
     let compiling = format!("{}\n{version}\n{}", compiler.describe(), flags.join(" "));
+    (flags, compiling)
+}
+
+/// what linking sources would make, w/o compiling anything: a key, the same for the same sources, headers,
+/// compiler, flags and linking, and the sources whose objects aren't there for what they are now
+pub struct Plan {
+    pub key: u64,
+    pub stale: Vec<String>,
+}
+
+/// the plan for linking sources (names inside dir) w/ compiler, see Plan
+pub fn plan(compiler: &Compiler, dir: &Path, sources: &[String]) -> Plan {
+    let (_, compiling) = compiling(compiler);
+    let mut key = recomp_abi::CodeHash::default();
+    // shared's own args, which follow the compiler
+    key.add(if cfg!(windows) && compiling.contains("Free Software Foundation") { b"-static-libgcc -shared\n" } else { b"-shared\n" });
+    let mut stale = Vec::new();
+    for source in sources {
+        let stamp = Stamp::of(dir, source, &compiling);
+        key.add(source.as_bytes());
+        key.add(b"\n");
+        key.add(stamp.text().as_bytes());
+        if !stamp.matches() {
+            stale.push(source.clone());
+        }
+    }
+    Plan { key: key.value(), stale }
+}
+
+/// objects, plus how many of them it used again
+fn objects_reusing(compiler: &Compiler, dir: &Path, sources: &[String], progress: Progress, pace: Pace) -> Result<(Vec<PathBuf>, usize), String> {
+    let (flags, compiling) = compiling(compiler);
     let stamps: Vec<Stamp> = sources.iter().map(|source| Stamp::of(dir, source, &compiling)).collect();
     let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let budget = spare_memory().map(|spare| spare.saturating_sub(RESERVE));
@@ -553,6 +585,32 @@ mod tests {
         std::fs::remove_file(dir.join("b.o")).unwrap();
         std::fs::write(dir.join("a.stamp"), "0\n").unwrap();
         assert_eq!(build(), 1, "b's object and a's stamp are wrong");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// the same files make the same key, a changed one another, and the plan names what has no object for what it is
+    #[test]
+    fn a_plan_keys_what_the_library_is_made_from() {
+        let Some(compiler) = Compiler::find() else { return };
+        let dir = std::env::temp_dir().join(format!("3dsrecomp plan {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        write("recomp.h", "#define ONE 1\n");
+        write("a.c", "#include \"recomp.h\"\nint a(void) { return ONE; }\n");
+        write("b.c", "int b(void) { return 2; }\n");
+        let sources = ["a.c".to_owned(), "b.c".to_owned()];
+        let first = plan(&compiler, &dir, &sources);
+        assert_eq!(first.stale, sources, "nothing compiled yet");
+        objects(&compiler, &dir, &sources, &|_, _| true, Pace::Full).unwrap();
+        let again = plan(&compiler, &dir, &sources);
+        assert_eq!(again.key, first.key);
+        assert!(again.stale.is_empty());
+        write("recomp.h", "#define ONE 2\n");
+        let changed = plan(&compiler, &dir, &sources);
+        assert_ne!(changed.key, first.key, "a header a source includes changed");
+        assert_eq!(changed.stale, ["a.c"]);
+        write("recomp.h", "#define ONE 1\n");
+        assert_ne!(plan(&compiler, &dir, &sources[..1]).key, first.key, "a file fewer links another library");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
