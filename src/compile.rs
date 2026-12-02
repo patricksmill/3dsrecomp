@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// floats must round exactly like the interpreter, so nothing gets fused into a multiply add
-const FLAGS: &[&str] = &["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"];
+/// the optimization level goes first, see Optimization
+const FLAGS: &[&str] = &["-ffp-contract=off", "-fno-math-errno", "-w"];
 /// stuff that only matters for ELF and Mach O, windows compilers refuse or ignore it
 const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden"];
 
@@ -67,16 +68,42 @@ impl Pace<'_> {
 /// how often the compiler of a core left free looks whether it can have it back
 const SPARE_CHECK: Duration = Duration::from_secs(1);
 
-/// a C compiler, the program plus args that go first (none for gcc, cc for zig, whose compiler is zig cc)
+/// how hard the compiler optimizes the generated C
+/// O1 compiles in well under half the time of O2, which matters most on slow machines (a Steam Deck), and
+/// on Kid Icarus its code ran as fast in UprisingHack's benchmarks, so a host can pick it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Optimization {
+    O1,
+    #[default]
+    O2,
+}
+
+impl Optimization {
+    fn flag(self) -> &'static str {
+        match self {
+            Optimization::O1 => "-O1",
+            Optimization::O2 => "-O2",
+        }
+    }
+}
+
+/// a C compiler, the program plus args that go first (none for gcc, cc for zig, whose compiler is zig cc),
+/// and the optimization level it compiles at
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiler {
     pub program: PathBuf,
     pub leading: Vec<String>,
+    pub optimization: Optimization,
 }
 
 impl Compiler {
     pub fn new(program: impl Into<PathBuf>, leading: &[&str]) -> Compiler {
-        Compiler { program: program.into(), leading: leading.iter().map(|arg| arg.to_string()).collect() }
+        Compiler { program: program.into(), leading: leading.iter().map(|arg| arg.to_string()).collect(), optimization: Optimization::default() }
+    }
+
+    /// the same compiler at another optimization level
+    pub fn optimizing(self, optimization: Optimization) -> Compiler {
+        Compiler { optimization, ..self }
     }
 
     /// whatever CC names, else the first usual one that runs
@@ -96,7 +123,7 @@ impl Compiler {
         }
         let mut words = value.split_whitespace();
         let program = words.next().unwrap_or(value);
-        Compiler { program: program.into(), leading: words.map(str::to_owned).collect() }
+        Compiler { program: program.into(), leading: words.map(str::to_owned).collect(), optimization: Optimization::default() }
     }
 
     /// does it run, asked for its version
@@ -241,7 +268,8 @@ pub fn objects(compiler: &Compiler, dir: &Path, sources: &[String], progress: Pr
 fn compiling(compiler: &Compiler) -> (Vec<&'static str>, String) {
     let version = compiler.version();
     let gcc = version.contains("Free Software Foundation");
-    let flags: Vec<&str> = [FLAGS, if gcc { GCC_FLAGS } else { &[] }, if cfg!(windows) { &[][..] } else { UNIX_FLAGS }].concat();
+    let level = [compiler.optimization.flag()];
+    let flags: Vec<&str> = [&level[..], FLAGS, if gcc { GCC_FLAGS } else { &[] }, if cfg!(windows) { &[][..] } else { UNIX_FLAGS }].concat();
     let compiling = format!("{}\n{}", identity(compiler, &version), flags.join(" "));
     (flags, compiling)
 }
@@ -524,6 +552,19 @@ mod tests {
         std::fs::write(&program, b"").unwrap();
         assert_eq!(Compiler::named(program.to_str().unwrap()), Compiler::new(&program, &[]));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// O2 stays the default and keeps its old stamp text, so builds from before the option still match,
+    /// and O1 goes in the flags and the stamp, so its objects never pass for O2's
+    #[test]
+    fn the_optimization_level_leads_the_flags_and_the_stamp() {
+        let Some(compiler) = Compiler::find() else { return };
+        let (flags, stamp) = compiling(&compiler);
+        assert_eq!(flags[..4], ["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"]);
+        let (flags, quick) = compiling(&compiler.clone().optimizing(Optimization::O1));
+        assert_eq!(flags[0], "-O1");
+        assert_ne!(stamp, quick);
+        assert_eq!(compiler.clone().optimizing(Optimization::O1).optimizing(Optimization::O2), compiler);
     }
 
     /// a big game's objects link however long their paths are, on windows too (32767 char command lines lol)
