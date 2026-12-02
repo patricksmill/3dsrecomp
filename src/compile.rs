@@ -107,6 +107,7 @@ impl Compiler {
     /// a command that runs it, leading args included
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
+        hide_window(&mut command);
         command.args(&self.leading);
         command
     }
@@ -128,6 +129,21 @@ impl Compiler {
     }
 }
 
+/// on windows, a console program started by a host w/ no console of its own (a game's window) gets a console window
+/// of its own, which pops up over the game and takes focus, so it runs w/o one instead
+pub fn hide_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// makes command run below normal priority so a game being played keeps the cpu while it compiles
 #[cfg(unix)]
 fn lower(command: &mut Command) {
@@ -145,7 +161,8 @@ fn lower(command: &mut Command) {
 fn lower(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    // creation_flags replaces the flags, so the hidden window has to be asked for again
+    command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -424,6 +441,7 @@ pub fn archive(objects: &[PathBuf], library: &Path) -> Result<(), String> {
         .unwrap_or_else(|| "ar".to_owned());
     let library = std::path::absolute(library).map_err(|e| format!("archiving failed, {e}"))?;
     let mut command = Command::new(&ar);
+    hide_window(&mut command);
     let objects = from_folder(&mut command, objects);
     finished(command.arg("rcs").arg(library).args(objects).status(), "archiving")
 }
