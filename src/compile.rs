@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// floats must round exactly like the interpreter, so nothing gets fused into a multiply add
-const FLAGS: &[&str] = &["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"];
+/// the optimization level goes first, see Optimization. -g0 bc zig cc adds debug info unasked, which on Kid Icarus
+/// made its lib 1.87 GB instead of 335 MB and its compile ~20% slower
+const FLAGS: &[&str] = &["-ffp-contract=off", "-fno-math-errno", "-w", "-g0"];
 /// stuff that only matters for ELF and Mach O, windows compilers refuse or ignore it
 const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden"];
 
@@ -67,16 +69,45 @@ impl Pace<'_> {
 /// how often the compiler of a core left free looks whether it can have it back
 const SPARE_CHECK: Duration = Duration::from_secs(1);
 
-/// a C compiler, the program plus args that go first (none for gcc, cc for zig, whose compiler is zig cc)
+/// how hard the compiler optimizes the generated C
+/// O1 compiles faster than O2 (~20% w/ zig cc on Kid Icarus, more w/ LLVM-MinGW clang), which matters most on slow machines (a Steam Deck), and
+/// on Kid Icarus its code ran as fast in UprisingHack's benchmarks, so a host can pick it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Optimization {
+    O1,
+    #[default]
+    O2,
+}
+
+impl Optimization {
+    /// zig cc turns -O1 into -O2 (its ReleaseFast) b4 clang sees it, and w/o an -O at all it builds Debug w/ sanitizers,
+    /// so for zig -O2 stays and clang gets -O1 behind it, the last -O clang sees being the one it uses
+    fn flags(self, zig: bool) -> &'static [&'static str] {
+        match (self, zig) {
+            (Optimization::O1, true) => &["-O2", "-Xclang", "-O1"],
+            (Optimization::O1, false) => &["-O1"],
+            (Optimization::O2, _) => &["-O2"],
+        }
+    }
+}
+
+/// a C compiler, the program plus args that go first (none for gcc, cc for zig, whose compiler is zig cc),
+/// and the optimization level it compiles at
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiler {
     pub program: PathBuf,
     pub leading: Vec<String>,
+    pub optimization: Optimization,
 }
 
 impl Compiler {
     pub fn new(program: impl Into<PathBuf>, leading: &[&str]) -> Compiler {
-        Compiler { program: program.into(), leading: leading.iter().map(|arg| arg.to_string()).collect() }
+        Compiler { program: program.into(), leading: leading.iter().map(|arg| arg.to_string()).collect(), optimization: Optimization::default() }
+    }
+
+    /// the same compiler at another optimization level
+    pub fn optimizing(self, optimization: Optimization) -> Compiler {
+        Compiler { optimization, ..self }
     }
 
     /// whatever CC names, else the first usual one that runs
@@ -96,7 +127,7 @@ impl Compiler {
         }
         let mut words = value.split_whitespace();
         let program = words.next().unwrap_or(value);
-        Compiler { program: program.into(), leading: words.map(str::to_owned).collect() }
+        Compiler { program: program.into(), leading: words.map(str::to_owned).collect(), optimization: Optimization::default() }
     }
 
     /// does it run, asked for its version
@@ -121,6 +152,11 @@ impl Compiler {
     /// is it gcc, the others refuse its garbage options
     fn is_gcc(&self) -> bool {
         self.version().contains("Free Software Foundation")
+    }
+
+    /// is it zig cc
+    fn is_zig(&self) -> bool {
+        self.program.file_stem().is_some_and(|stem| stem == "zig") && self.leading.first().is_some_and(|arg| arg == "cc")
     }
 
     /// how it's called, for messages
@@ -241,7 +277,7 @@ pub fn objects(compiler: &Compiler, dir: &Path, sources: &[String], progress: Pr
 fn compiling(compiler: &Compiler) -> (Vec<&'static str>, String) {
     let version = compiler.version();
     let gcc = version.contains("Free Software Foundation");
-    let flags: Vec<&str> = [FLAGS, if gcc { GCC_FLAGS } else { &[] }, if cfg!(windows) { &[][..] } else { UNIX_FLAGS }].concat();
+    let flags: Vec<&str> = [compiler.optimization.flags(compiler.is_zig()), FLAGS, if gcc { GCC_FLAGS } else { &[] }, if cfg!(windows) { &[][..] } else { UNIX_FLAGS }].concat();
     let compiling = format!("{}\n{}", identity(compiler, &version), flags.join(" "));
     (flags, compiling)
 }
@@ -524,6 +560,29 @@ mod tests {
         std::fs::write(&program, b"").unwrap();
         assert_eq!(Compiler::named(program.to_str().unwrap()), Compiler::new(&program, &[]));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// O2 stays the default and keeps its old stamp text, so builds from before the option still match,
+    /// and O1 goes in the flags and the stamp, so its objects never pass for O2's
+    #[test]
+    fn the_optimization_level_leads_the_flags_and_the_stamp() {
+        let Some(compiler) = Compiler::find() else { return };
+        let (flags, stamp) = compiling(&compiler);
+        assert_eq!(flags[..5], ["-O2", "-ffp-contract=off", "-fno-math-errno", "-w", "-g0"]);
+        let (flags, quick) = compiling(&compiler.clone().optimizing(Optimization::O1));
+        assert_eq!(flags[0], "-O1");
+        assert_ne!(stamp, quick);
+        assert_eq!(compiler.clone().optimizing(Optimization::O1).optimizing(Optimization::O2), compiler);
+    }
+
+    /// zig cc would turn a plain -O1 into -O2, so clang gets it behind zig's back
+    #[test]
+    fn zig_gets_o1_thru_to_clang() {
+        let zig = Compiler::new(Path::new("tools").join(if cfg!(windows) { "zig.exe" } else { "zig" }), &["cc"]);
+        assert!(zig.is_zig() && !Compiler::new("clang", &[]).is_zig() && !Compiler::new("zig", &["build-exe"]).is_zig());
+        assert_eq!(Optimization::O1.flags(true), ["-O2", "-Xclang", "-O1"]);
+        assert_eq!(Optimization::O1.flags(false), ["-O1"]);
+        assert_eq!(Optimization::O2.flags(true), ["-O2"]);
     }
 
     /// a big game's objects link however long their paths are, on windows too (32767 char command lines lol)
